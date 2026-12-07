@@ -1,0 +1,31 @@
+# Politica de escalado del servicio Usuarios (ver docs/estrategia-escalado.md).
+# Umbrales calibrados con las mediciones de docs/curva-escalado.md:
+# una replica (2 CPU / 512 MiB) satura lecturas a ~1200 rps, la rodilla
+# p95 <= 500 ms esta entre 100 y 1000 sesiones en burst, y el consumo de
+# memoria crece ~40 KB por conexion (441 MiB a 10000 sesiones en 1 replica).
+servicio: usuarios
+compose: ../compose.yaml
+
+replicas:
+  min: 1
+  max: 4        # host de 8 cores / 2 CPU por replica (medido)
+  inicial: 2    # base ~4500 sesiones (think 15 s) sin autoscaler
+
+umbrales:
+  # podman stats CPUPerc: 100 = 1 core; 150 = 1.5 de los 2 cores (75 % del limite)
+  cpu_pct_salida: 150
+  memoria_pct_salida: 70
+  latencia_p95_ms_salida: 500
+  cpu_pct_entrada: 40
+  memoria_pct_entrada: 30
+  latencia_p95_ms_entrada: 200
+
+intervalos:
+  muestreo_s: 10
+  enfriamiento_salida_s: 60
+  enfriamiento_entrada_s: 300
+  muestras_bajas_para_bajar: 5
+
+base_datos:
+  pool_max_por_replica: 64
+  nota: "El lider Raft acota las escrituras agregadas (~5-25/s medidos); escalar la API no sube ese techo. Si la latencia es alta con CPU baja, el cuello es la DB: no escalar, revisar group commit/disco."

@@ -28,6 +28,7 @@ src/
 ├── security.rs          # Argon2id, tokens, CSRF, cookies, TOTP
 ├── state.rs             # AppState, Config y traits inyectables
 ├── store.rs             # UserStore + InMemoryStore
+├── rqlite.rs            # Adaptador rqlite de UserStore (HTTP)
 └── routes/
     ├── auth.rs          # Registro, login, sesiones, reset y verificación
     ├── admin.rs         # Login TOTP, step-up, recuperación y roles
@@ -43,7 +44,7 @@ src/
 
 | Frontera | Trait | Implementación por defecto |
 | --- | --- | --- |
-| Persistencia | `UserStore` | `InMemoryStore` (aislado por test) |
+| Persistencia | `UserStore` | `RqliteStore` si `RQLITE_*` está completo; si no, `InMemoryStore` |
 | Reloj | `Clock` | `SystemClock` |
 | Entropía/tokens | `TokenSource` | `SystemTokens` (CSPRNG) |
 | Email | `EmailSender` | `LoggingEmailSender` / `InMemoryEmailSender` |
@@ -55,7 +56,7 @@ src/
 - `AppState::from_env()` → constructor del binario: sin cuentas de prueba, sin
   catálogo y con secretos leídos del entorno.
 
-La persistencia real (rqlite) queda como adaptador de `UserStore`. El esquema y
+La persistencia real usa el adaptador rqlite de `UserStore` (`src/rqlite.rs`); las operaciones concurrentes son atómicas en la base. El esquema y
 las invariantes viven en `migrations/` y en el repositorio de base de datos.
 
 ## Endpoints
@@ -135,7 +136,7 @@ Escucha en `http://0.0.0.0:3000`. Variables:
 | `RUST_LOG` | Filtro de logs (default `nullstore_users=info`) |
 | `NULLSTORE_ADMIN_TOTP_SECRET_HEX` | Secreto TOTP del admin, hexadecimal |
 | `NULLSTORE_OWNER_RECOVERY_KEY_SHA256` | SHA-256 de la llave maestra del owner |
-| `RQLITE_*` | Reservadas para el adaptador rqlite (ver `.env.example`) |
+| `RQLITE_URL, RQLITE_USER, RQLITE_PASSWORD` | Conexión al adaptador rqlite (ver `.env.example`); sin ellas se usa memoria |
 
 Sin `NULLSTORE_ADMIN_TOTP_SECRET_HEX` el MFA admin no acepta códigos; sin
 `NULLSTORE_OWNER_RECOVERY_KEY_SHA256` la recuperación del owner queda deshabilitada.
@@ -181,5 +182,9 @@ python3 simulation/simulate_db.py
 - Modelo de datos: [docs/modelo-datos-nullstore.md](docs/modelo-datos-nullstore.md)
 - Matriz de riesgo: [docs/matriz-riesgo-autenticacion.md](docs/matriz-riesgo-autenticacion.md)
 - Base de datos rqlite: [docs/base-de-datos.md](docs/base-de-datos.md)
+- Stress de contenedor: [docs/stress-contenedor-usuarios.md](docs/stress-contenedor-usuarios.md)
+- Curva de escalado: [docs/curva-escalado.md](docs/curva-escalado.md)
+- Estrategia de escalado: [docs/estrategia-escalado.md](docs/estrategia-escalado.md)
+- Optimizacion 1000 usuarios: [docs/optimizacion-1000-usuarios.md](docs/optimizacion-1000-usuarios.md)
 - Plan de QA: [tests/QA_PLAN.md](tests/QA_PLAN.md)
 - Actualización de seguridad: [docs/actualizacion-seguridad-2026-12.md](docs/actualizacion-seguridad-2026-12.md)
