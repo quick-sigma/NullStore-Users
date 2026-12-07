@@ -188,6 +188,72 @@ Reglas:
 - Si están separados, `user_id`, `product_id` y `variant_id` son referencias lógicas y se validan por API.
 - `purchase` y `cart_event` quedan como analítica; `shop_order` es la fuente de verdad transaccional.
 
+### 3.6 Contrato HTTP preciso (implementado en P3)
+
+Esta sección cierra la ambigüedad de #19. Es el contrato que aplican los
+handlers y la suite de `tests/`.
+
+#### Matriz de éxito
+
+| Método | Ruta | Autenticación | Request | Éxito | CSRF |
+| --- | --- | --- | --- | --- | --- |
+| POST | `/auth/register` | Pública | `{email,password,display_name?}`, `deny_unknown_fields` | 201 `{id,public_id,email,kind,status,verification_required}` | No |
+| POST | `/auth/email/verify` | Token | `{token}` | 204 | No |
+| POST | `/auth/login` | Pública | `{email,password}` | 200 `{user,roles,permissions,csrf_token}` + cookie | No |
+| POST | `/auth/logout` | Sesión | — | 204 | No (excepción documentada) |
+| GET | `/auth/me` | Sesión | — | 200 `{user,roles,permissions,csrf_token}` | No |
+| POST | `/auth/password/forgot` | Pública | `{email}` | 202 `{status:"accepted"}` siempre | No |
+| POST | `/auth/password/reset` | Token | `{token,password}` | 204 | No |
+| GET | `/auth/sessions` | Sesión | — | 200 `{sessions:[...]}` | No |
+| DELETE | `/auth/sessions/{id}` | Sesión | — | 204 | Sí |
+| POST | `/admin/auth/login` | Staff | `{email,password}` | 200 `{status:"mfa_required",mfa_required:"mfa_required",challenge_id}`; sin cookie | No |
+| POST | `/admin/auth/mfa/verify` | Challenge | `{challenge_id,code}` | 200 identidad + cookie admin | No |
+| POST | `/admin/auth/step-up` | Admin | `{password,code}` | 200 `{step_up:true,step_up_at}` | Sí |
+| POST | `/admin/recovery` | Llave maestra | `{recovery_key}` | 202 `{request_id,status:"pending",execute_after}`; sin cookie | No |
+| POST | `/admin/users/{id}/roles` | Staff con `users:manage` + step-up | `{role}` | 200 `{user,roles}` | Sí |
+| GET | `/cart` | Cliente | — | 200 `{items,subtotal_clp,total_clp}` | No |
+| POST | `/cart/items` | Cliente | `{product_id,variant_id?,qty}` | 201 `{id,product_id,variant_id,qty,unit_price_clp,line_total_clp}` | Sí |
+| PATCH | `/cart/items/{id}` | Cliente | `{qty}` | 200 ítem actualizado | Sí |
+| DELETE | `/cart/items/{id}` | Cliente | — | 204 | Sí |
+| POST | `/cart/merge` | Cliente | `{items:[...],merge_id?}` | 200 `{cart,adjusted}` | Sí |
+| POST | `/orders` | Pública o sesión | `{contact_email,items,shipping_clp?,shipping_address?}` | 201 orden + `tracking_token` | Solo con sesión |
+| GET | `/orders/{public_id}` | Dueño o admin | — | 200 orden | No |
+| GET | `/orders/track/{token}` | Token | — | 200 orden | No |
+
+#### Errores y códigos
+
+| Status | `code` | Cuándo |
+| --- | --- | --- |
+| 400 | `invalid_json`, `invalid_recovery_key` | JSON malformado o llave maestra inválida |
+| 401 | `unauthorized`, `invalid_credentials`, `mfa_required`, `invalid_mfa_code`, `invalid_token` | Sin sesión, credenciales malas o token vencido |
+| 403 | `csrf_invalid`, `step_up_required`, `invalid_step_up`, `forbidden` | CSRF, step-up o permisos |
+| 404 | `not_found` | Recurso inexistente o no visible (IDOR) |
+| 409 | `email_exists`, `unknown_product`, `insufficient_stock` | Conflicto de estado |
+| 413 | `payload_too_large` | Cuerpo mayor a 2 MB |
+| 415 | `unsupported_media_type` | Falta `Content-Type: application/json` |
+| 422 | `validation_error` | Campo inválido, ausente, tipo incorrecto o clave JSON duplicada |
+| 429 | `rate_limited` | 5 fallos de login por email + IP en 15 min |
+| 500 | `internal_error` | Fallo interno sin filtrar detalles |
+
+El sobre es siempre `{"code":"...","message":"..."}` con
+`Content-Type: application/json` (salvo 405 del router, que solo exige
+`Allow`).
+
+#### Decisiones operativas
+
+- **CSRF:** header `x-csrf-token`. `GET /auth/me` rota el token.
+  `POST /auth/logout` se exime porque solo revoca la sesión portadora.
+- **Step-up concreto:** `POST /admin/users/{id}/roles` es la acción sensible de
+  referencia; sin `step_up_at` vigente (10 min) responde 403
+  `step_up_required`.
+- **Idempotencia:** `Idempotency-Key` en `POST /orders`; `merge_id` en
+  `POST /cart/merge`. El reintento devuelve la misma respuesta.
+- **Duplicados JSON:** se rechazan con 422.
+- **Cookies:** `__Host-ns_session` y `__Host-ns_admin`; `HttpOnly; Secure;
+  SameSite=Lax`.
+- **Persistencia:** la suite usa `InMemoryStore` inyectado. El adaptador rqlite
+  implementará `UserStore` sin cambiar el contrato HTTP.
+
 ## 4. Plan de tests para Cuba
 
 ### 4.1 Base de datos

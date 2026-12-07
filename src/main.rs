@@ -1,4 +1,4 @@
-use nullstore_users::app;
+use nullstore_users::{AppState, app_with_state};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -15,7 +15,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     tracing::info!("escuchando en http://{addr}");
 
-    axum::serve(listener, app()).await?;
+    axum::serve(listener, app_with_state(AppState::from_env())).await?;
 
     Ok(())
 }

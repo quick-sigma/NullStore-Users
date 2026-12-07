@@ -1,0 +1,8 @@
+{
+  "name": "qa-test-guard",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./index.js"
+  }
+}
