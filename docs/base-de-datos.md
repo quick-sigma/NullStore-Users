@@ -44,6 +44,7 @@ curl -s -u "$RQLITE_USER:$RQLITE_PASSWORD" -XPOST "$RQLITE_URL/db/query" \
 |---|---|---|
 | `migrations/001_auth.sql` | Usuarios | identidad, roles, sesiones, TOTP, recuperación, auditoría |
 | `simulation/schema/002_cart_order.sql` | backend | carrito privado, órdenes, ítems e historial |
+| `migrations/003_idempotency.sql` | Usuarios | claves de idempotencia (checkout y merge) |
 
 Invariantes documentadas: `docs/hechos-base-datos-y-backend.md` (DB-01 … DB-20).
 Validación independiente: 43/43 PASS (issue #12 del repo de Usuarios).
@@ -54,7 +55,7 @@ Validación independiente: 43/43 PASS (issue #12 del repo de Usuarios).
 python3 - <<'PY'
 import json, re
 stmts = []
-for p in ("migrations/001_auth.sql", "simulation/schema/002_cart_order.sql"):
+for p in ("migrations/001_auth.sql", "simulation/schema/002_cart_order.sql", "migrations/003_idempotency.sql"):
     sql = re.sub(r"--.*", "", open(p).read())
     stmts += [s.strip() for s in sql.split(";") if s.strip() and not s.strip().upper().startswith("PRAGMA")]
 json.dump(stmts, open("/tmp/users-schema.json", "w"))
