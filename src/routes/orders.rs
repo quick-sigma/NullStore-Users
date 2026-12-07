@@ -13,14 +13,14 @@ use serde_json::json;
 
 use crate::{
     error::{ApiError, ApiJson},
-    models::SessionKind,
+    models::{Session, SessionKind},
     routes::{
         cart::CartLineRequest,
-        support::{audit, json_status, optional_session, require_any, require_csrf},
+        support::{audit_event, json_status, optional_session, require_any, require_csrf},
     },
     security::{normalize_email, sha256_hex},
     state::AppState,
-    store::{NewOrder, NewOrderItem},
+    store::{IdempotencyClaim, NewOrder, NewOrderItem, claim_or_wait_idempotency},
 };
 
 /// Checkout de invitado o de usuario registrado.
@@ -75,12 +75,58 @@ pub async fn create_order(
         .map(|session| format!("user:{}", session.user_id))
         .unwrap_or_else(|| format!("guest:{contact_email}"));
     let idempotency_key = idempotency_key(&headers, &namespace);
-    if let Some(key) = idempotency_key.as_deref()
-        && let Some(previous) = state.store.get_idempotency(key).await
-    {
-        return Ok(json_status(StatusCode::CREATED, previous));
+    // Reclamo atómico: un solo llamante crea la orden; los reintentos en
+    // paralelo esperan y reciben la misma respuesta ya guardada.
+    let mut claimed = false;
+    if let Some(key) = idempotency_key.as_deref() {
+        match claim_or_wait_idempotency(state.store.as_ref(), key).await {
+            IdempotencyClaim::Claimed => {
+                claimed = true;
+            }
+            IdempotencyClaim::Completed(previous) => {
+                return Ok(json_status(StatusCode::CREATED, previous));
+            }
+            IdempotencyClaim::InProgress => {
+                return Err(ApiError::conflict(
+                    "idempotency_in_progress",
+                    "idempotent operation already in progress",
+                ));
+            }
+        }
     }
+    let result = create_order_body(
+        &state,
+        &headers,
+        &request,
+        session,
+        contact_email,
+        shipping_clp,
+    )
+    .await;
+    match result {
+        Ok(body) => {
+            if let Some(key) = idempotency_key.as_deref() {
+                state.store.save_idempotency(key, body.clone()).await;
+            }
+            Ok(json_status(StatusCode::CREATED, body))
+        }
+        Err(error) => {
+            if claimed && let Some(key) = idempotency_key.as_deref() {
+                state.store.release_idempotency(key).await;
+            }
+            Err(error)
+        }
+    }
+}
 
+async fn create_order_body(
+    state: &AppState,
+    headers: &HeaderMap,
+    request: &OrderRequest,
+    session: Option<Session>,
+    contact_email: String,
+    shipping_clp: i64,
+) -> Result<serde_json::Value, ApiError> {
     let mut requested: BTreeMap<(u64, Option<u64>), u32> = BTreeMap::new();
     for line in &request.items {
         if line.qty == 0 {
@@ -106,6 +152,28 @@ pub async fn create_order(
         }
         products.insert(*product_id, product);
     }
+    // Descuento atomico de stock (saga compensable si la orden falla).
+    let mut decremented: Vec<(u64, Option<u64>, u32)> = Vec::new();
+    for line in &request.items {
+        if state
+            .catalog
+            .decrement_stock(line.product_id, line.variant_id, line.qty)
+            .await
+        {
+            decremented.push((line.product_id, line.variant_id, line.qty));
+        } else {
+            for (product_id, variant_id, qty) in &decremented {
+                state
+                    .catalog
+                    .restore_stock(*product_id, *variant_id, *qty)
+                    .await;
+            }
+            return Err(ApiError::conflict(
+                "insufficient_stock",
+                "requested quantity exceeds stock",
+            ));
+        }
+    }
     let mut order_items = Vec::with_capacity(request.items.len());
     let mut subtotal_clp = 0_i64;
     for line in &request.items {
@@ -127,46 +195,61 @@ pub async fn create_order(
     let total_clp = subtotal_clp + shipping_clp;
     let tracking_token = state.tokens.token(32);
     let tracking_token_hash = sha256_hex(tracking_token.as_bytes());
-    let shipping_address_json =
-        serde_json::to_string(&request.shipping_address.unwrap_or_else(|| json!({})))
-            .map_err(|_| ApiError::internal())?;
+    let shipping_address_json = serde_json::to_string(
+        &request
+            .shipping_address
+            .clone()
+            .unwrap_or_else(|| json!({})),
+    )
+    .map_err(|_| ApiError::internal())?;
     let now = state.clock.now_secs();
-    let order = state
+    let order_result = state
         .store
-        .create_order(NewOrder {
-            public_id: state.tokens.public_id("ord_"),
-            user_id: session.as_ref().map(|session| session.user_id),
-            contact_email,
-            subtotal_clp,
-            shipping_clp,
-            total_clp,
-            tracking_token_hash,
-            shipping_address_json,
-            metadata: json!({
-                "source": if session.is_some() { "account" } else { "guest" },
-            })
-            .to_string(),
-            created_at: now,
-            items: order_items,
+        .create_order({
+            let public_id = state.tokens.public_id("ord_");
+            let audit_event = audit_event(
+                state,
+                session.as_ref().map(|session| session.user_id),
+                "order.create",
+                "order",
+                Some(public_id.clone()),
+                json!({ "guest": session.is_none() }),
+                headers,
+            );
+            NewOrder {
+                public_id,
+                user_id: session.as_ref().map(|session| session.user_id),
+                contact_email,
+                subtotal_clp,
+                shipping_clp,
+                total_clp,
+                tracking_token_hash,
+                shipping_address_json,
+                metadata: json!({
+                    "source": if session.is_some() { "account" } else { "guest" },
+                })
+                .to_string(),
+                created_at: now,
+                items: order_items,
+                audit: Some(audit_event),
+            }
         })
-        .await?;
-
+        .await;
+    let order = match order_result {
+        Ok(order) => order,
+        Err(error) => {
+            for (product_id, variant_id, qty) in &decremented {
+                state
+                    .catalog
+                    .restore_stock(*product_id, *variant_id, *qty)
+                    .await;
+            }
+            return Err(ApiError::from(error));
+        }
+    };
     let mut body = serde_json::to_value(order.view()).map_err(|_| ApiError::internal())?;
     body["tracking_token"] = json!(tracking_token);
-    audit(
-        &state,
-        session.as_ref().map(|session| session.user_id),
-        "order.create",
-        "order",
-        Some(order.public_id.clone()),
-        json!({ "guest": session.is_none() }),
-        &headers,
-    )
-    .await;
-    if let Some(key) = idempotency_key {
-        state.store.save_idempotency(&key, body.clone()).await;
-    }
-    Ok(json_status(StatusCode::CREATED, body))
+    Ok(body)
 }
 
 /// Consulta privada: solo el dueño o un admin.

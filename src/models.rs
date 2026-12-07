@@ -330,6 +330,7 @@ pub struct EmailTokenRecord {
 pub struct RecoveryRequestRecord {
     pub id: u64,
     pub user_id: u64,
+    pub recovery_key_id: Option<u64>,
     pub status: String,
     pub requested_at: u64,
     pub execute_after: u64,
@@ -340,6 +341,7 @@ pub struct RecoveryRequestRecord {
 /// Intento de login para rate limiting.
 #[derive(Clone, Debug)]
 pub struct LoginAttempt {
+    pub id: u64,
     pub key: String,
     pub ip: String,
     pub success: bool,

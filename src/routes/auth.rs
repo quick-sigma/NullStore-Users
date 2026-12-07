@@ -13,12 +13,15 @@ use crate::{
     error::{ApiError, ApiJson},
     models::{LoginAttempt, SessionKind, SessionView, UserKind, UserStatus},
     routes::support::{
-        attach_session_cookie, audit, clear_session_cookie, identity_payload, issue_session,
-        json_status, require_any, require_csrf, send_email_token,
+        attach_session_cookie, audit, audit_event, clear_session_cookie, identity_payload,
+        issue_session, json_status, require_any, require_csrf, reserve_login_with_wait,
+        send_email_token,
     },
-    security::{hash_password, normalize_email, sha256_hex, valid_password, verify_password},
+    security::{
+        hash_password_async, normalize_email, sha256_hex, valid_password, verify_password_async,
+    },
     state::AppState,
-    store::{NewEmailToken, NewUser, StoreError},
+    store::{NewEmailToken, NewUser, PendingEmailToken, StoreError},
 };
 
 /// Petición de registro. `deny_unknown_fields` bloquea mass assignment.
@@ -100,47 +103,47 @@ pub async fn register(
             "password must be between 8 and 1024 characters",
         ));
     }
-    let password_hash = hash_password(&request.password).map_err(|error| {
-        tracing::error!(error = %error, "no se pudo hashear la contraseña");
-        ApiError::internal()
-    })?;
+    let password_hash = hash_password_async(request.password.clone())
+        .await
+        .map_err(|error| {
+            tracing::error!(error = %error, "no se pudo hashear la contraseña");
+            ApiError::internal()
+        })?;
     let now = state.clock.now_secs();
-    let user = state
-        .store
-        .create_user(NewUser {
-            public_id: state.tokens.public_id("usr_"),
-            email,
-            password_hash,
-            display_name: request.display_name.trim().to_owned(),
-            kind: UserKind::Customer,
-            status: UserStatus::Pending,
-            roles: vec!["customer".to_owned()],
-            created_at: now,
-        })
-        .await?;
-
+    let public_id = state.tokens.public_id("usr_");
     let raw_token = state.tokens.token(32);
-    let _ = state
-        .store
-        .create_email_token(NewEmailToken {
-            user_id: user.id,
-            kind: "verify".to_owned(),
-            token_hash: sha256_hex(raw_token.as_bytes()),
-            expires_at: now + state.config.email_token_ttl,
-            created_at: now,
-        })
-        .await;
-    send_email_token(&state, &user.email, "verify", &raw_token).await;
-    audit(
+    let audit_event = audit_event(
         &state,
-        Some(user.id),
+        None,
         "auth.register",
         "user",
-        Some(user.public_id.clone()),
+        Some(public_id.clone()),
         json!({ "kind": "customer" }),
         &headers,
-    )
-    .await;
+    );
+    let user = state
+        .store
+        .create_user_with_verify_token(
+            NewUser {
+                public_id,
+                email,
+                password_hash,
+                display_name: request.display_name.trim().to_owned(),
+                kind: UserKind::Customer,
+                status: UserStatus::Pending,
+                roles: vec!["customer".to_owned()],
+                created_at: now,
+            },
+            Some(PendingEmailToken {
+                kind: "verify".to_owned(),
+                token_hash: sha256_hex(raw_token.as_bytes()),
+                expires_at: now + state.config.email_token_ttl,
+                created_at: now,
+            }),
+            Some(audit_event),
+        )
+        .await?;
+    send_email_token(&state, &user.email, "verify", &raw_token).await;
 
     Ok(json_status(
         StatusCode::CREATED,
@@ -167,17 +170,9 @@ pub async fn login(
     let now = state.clock.now_secs();
     let ip = crate::security::client_ip(&headers);
     let rate_key = format!("customer:{}", sha256_hex(email.as_bytes()));
-    let failed = state
-        .store
-        .failed_login_attempts(
-            &rate_key,
-            &ip,
-            now.saturating_sub(state.config.login_rate_window),
-        )
-        .await;
-    if failed >= state.config.login_rate_limit {
-        return Err(ApiError::rate_limited());
-    }
+    // Reserva atómica: el intento tentativo se registra antes de verificar
+    // la contraseña; así, los intentos paralelos no pueden saltar el límite.
+    let reservation = reserve_login_with_wait(&state, &rate_key, &ip, now).await?;
 
     let user = state.store.find_user_by_email(&email).await;
     let password_hash = user
@@ -185,48 +180,21 @@ pub async fn login(
         .map_or(state.dummy_password_hash.as_str(), |user| {
             user.password_hash.as_str()
         });
-    let password_ok = verify_password(&request.password, password_hash);
+    let password_ok =
+        verify_password_async(request.password.clone(), password_hash.to_owned()).await;
     let valid = password_ok
         && user.as_ref().is_some_and(|user| {
             user.kind == UserKind::Customer && user.status == UserStatus::Active
         });
+    // El fallo tentativo ya quedó registrado en la reserva atómica.
     let Some(user) = user else {
-        state
-            .store
-            .record_login_attempt(LoginAttempt {
-                key: rate_key,
-                ip,
-                success: false,
-                created_at: now,
-            })
-            .await;
         return Err(ApiError::invalid_credentials());
     };
     if !valid {
-        state
-            .store
-            .record_login_attempt(LoginAttempt {
-                key: rate_key,
-                ip,
-                success: false,
-                created_at: now,
-            })
-            .await;
         return Err(ApiError::invalid_credentials());
     }
 
-    state
-        .store
-        .record_login_attempt(LoginAttempt {
-            key: rate_key,
-            ip,
-            success: true,
-            created_at: now,
-        })
-        .await;
-    state.store.mark_login(user.id, now).await?;
-    let issued = issue_session(&state, user.id, SessionKind::Customer, &headers).await?;
-    audit(
+    let audit_event = audit_event(
         &state,
         Some(user.id),
         "auth.login",
@@ -234,8 +202,24 @@ pub async fn login(
         Some(user.public_id.clone()),
         json!({ "kind": "customer" }),
         &headers,
-    )
-    .await;
+    );
+    state
+        .store
+        .finalize_login(
+            Some(reservation),
+            Some(LoginAttempt {
+                id: 0,
+                key: rate_key,
+                ip,
+                success: true,
+                created_at: now,
+            }),
+            Some(user.id),
+            now,
+            Some(audit_event),
+        )
+        .await?;
+    let issued = issue_session(&state, user.id, SessionKind::Customer, &headers).await?;
 
     let response = Json(identity_payload(&user, &issued.csrf_token)).into_response();
     Ok(attach_session_cookie(&state, response, &issued))
@@ -278,9 +262,20 @@ pub async fn me(State(state): State<AppState>, headers: HeaderMap) -> Result<Res
         .await
         .ok_or_else(ApiError::unauthorized)?;
     let csrf_token = state.tokens.token(32);
+    let now = state.clock.now_secs();
+    let idle_ttl = match session.kind {
+        SessionKind::Customer => state.config.session_idle_ttl,
+        SessionKind::Admin => state.config.admin_session_idle_ttl,
+    };
+    let idle_expires_at = (now + idle_ttl).min(session.expires_at);
     state
         .store
-        .update_session_csrf(session.id, &sha256_hex(csrf_token.as_bytes()))
+        .touch_session_csrf(
+            session.id,
+            now,
+            idle_expires_at,
+            &sha256_hex(csrf_token.as_bytes()),
+        )
         .await?;
     Ok(Json(identity_payload(&user, &csrf_token)).into_response())
 }
@@ -338,10 +333,12 @@ pub async fn reset_password(
         ));
     }
     let now = state.clock.now_secs();
-    let password_hash = hash_password(&request.password).map_err(|error| {
-        tracing::error!(error = %error, "no se pudo hashear la contraseña");
-        ApiError::internal()
-    })?;
+    let password_hash = hash_password_async(request.password.clone())
+        .await
+        .map_err(|error| {
+            tracing::error!(error = %error, "no se pudo hashear la contraseña");
+            ApiError::internal()
+        })?;
     let token_hash = sha256_hex(request.token.as_bytes());
     let user_id = state
         .store

@@ -103,6 +103,54 @@ pub fn verify_password(password: &str, phc: &str) -> bool {
     }
 }
 
+/// Semaforo global de operaciones Argon2: acota cuantas operaciones
+/// criptograficas corren en paralelo (backpressure honesta; la cola de
+/// futuros esperando es barata, los hilos bloqueantes quedan acotados).
+fn argon2_slots() -> std::sync::Arc<tokio::sync::Semaphore> {
+    static SLOTS: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> =
+        std::sync::OnceLock::new();
+    SLOTS
+        .get_or_init(|| {
+            let permits = std::thread::available_parallelism()
+                .map(|count| count.get())
+                .unwrap_or(2)
+                .clamp(1, 8);
+            std::sync::Arc::new(tokio::sync::Semaphore::new(permits))
+        })
+        .clone()
+}
+
+/// Hash Argon2 en un hilo bloqueante dedicado, con cupo de concurrencia.
+/// Nunca debe llamarse desde el camino async en forma sincrona: bloquea
+/// los workers del runtime y estrella la latencia del resto.
+pub async fn hash_password_async(password: String) -> Result<String, SecurityError> {
+    let permit = argon2_slots()
+        .acquire_owned()
+        .await
+        .map_err(|_| SecurityError("semaforo argon2 cerrado".to_owned()))?;
+    tokio::task::spawn_blocking(move || {
+        let result = hash_password(&password);
+        drop(permit);
+        result
+    })
+    .await
+    .map_err(|error| SecurityError(format!("tarea argon2: {error}")))?
+}
+
+/// Verifica Argon2 en un hilo bloqueante dedicado, con cupo de concurrencia.
+pub async fn verify_password_async(password: String, phc: String) -> bool {
+    let Ok(permit) = argon2_slots().acquire_owned().await else {
+        return false;
+    };
+    tokio::task::spawn_blocking(move || {
+        let ok = verify_password(&password, &phc);
+        drop(permit);
+        ok
+    })
+    .await
+    .unwrap_or(false)
+}
+
 /// Normaliza y valida un email. Devuelve la forma canónica en minúsculas.
 pub fn normalize_email(raw: &str) -> Option<String> {
     let email = raw.trim().to_ascii_lowercase();
@@ -197,9 +245,11 @@ pub fn constant_time_eq(left: &str, right: &str) -> bool {
 }
 
 /// Verifica un código TOTP de 6 dígitos con una ventana de ±1 paso.
-pub fn verify_totp(secret: &[u8], code: &str, now_secs: u64) -> bool {
+/// Devuelve el paso que coincidió, para persistir el ultimo paso usado
+/// y rechazar replays del mismo código.
+pub fn verify_totp_step(secret: &[u8], code: &str, now_secs: u64) -> Option<u64> {
     if secret.is_empty() || code.len() != 6 || !code.bytes().all(|byte| byte.is_ascii_digit()) {
-        return false;
+        return None;
     }
     let step = now_secs / 30;
     for offset in [-1_i64, 0, 1] {
@@ -211,10 +261,15 @@ pub fn verify_totp(secret: &[u8], code: &str, now_secs: u64) -> bool {
         };
         let candidate = format!("{candidate:06}");
         if constant_time_eq(&candidate, code) {
-            return true;
+            return Some(candidate_step);
         }
     }
-    false
+    None
+}
+
+/// Verifica un código TOTP de 6 dígitos con una ventana de ±1 paso.
+pub fn verify_totp(secret: &[u8], code: &str, now_secs: u64) -> bool {
+    verify_totp_step(secret, code, now_secs).is_some()
 }
 
 /// Genera el código TOTP actual. Se usa en pruebas y en el alta de TOTP.

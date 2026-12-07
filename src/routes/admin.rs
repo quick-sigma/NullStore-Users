@@ -14,13 +14,14 @@ use crate::{
     error::{ApiError, ApiJson},
     models::{LoginAttempt, SessionKind, UserKind, UserStatus, UserView},
     routes::support::{
-        attach_session_cookie, audit, identity_payload, issue_session, json_status, require_admin,
-        require_csrf,
+        attach_session_cookie, audit, audit_event, identity_payload, issue_session, json_status,
+        require_admin, require_csrf, reserve_login_with_wait,
     },
     security::{
-        client_ip, constant_time_eq, normalize_email, sha256_hex, verify_password, verify_totp,
+        client_ip, constant_time_eq, normalize_email, sha256_hex, verify_password_async,
+        verify_totp, verify_totp_step,
     },
-    state::{AdminChallenge, AppState},
+    state::AppState,
     store::{NewRecoveryRequest, role_permissions},
 };
 
@@ -82,17 +83,7 @@ pub async fn admin_login(
     let now = state.clock.now_secs();
     let ip = client_ip(&headers);
     let rate_key = format!("admin:{}", sha256_hex(email.as_bytes()));
-    let failed = state
-        .store
-        .failed_login_attempts(
-            &rate_key,
-            &ip,
-            now.saturating_sub(state.config.login_rate_window),
-        )
-        .await;
-    if failed >= state.config.login_rate_limit {
-        return Err(ApiError::rate_limited());
-    }
+    let reservation = reserve_login_with_wait(&state, &rate_key, &ip, now).await?;
 
     let user = state.store.find_user_by_email(&email).await;
     let password_hash = user
@@ -100,61 +91,21 @@ pub async fn admin_login(
         .map_or(state.dummy_password_hash.as_str(), |user| {
             user.password_hash.as_str()
         });
-    let password_ok = verify_password(&request.password, password_hash);
+    let password_ok =
+        verify_password_async(request.password.clone(), password_hash.to_owned()).await;
     let valid = password_ok
         && user
             .as_ref()
             .is_some_and(|user| user.kind == UserKind::Staff && user.status == UserStatus::Active);
+    // El fallo tentativo ya quedó registrado en la reserva atómica.
     let Some(user) = user else {
-        state
-            .store
-            .record_login_attempt(LoginAttempt {
-                key: rate_key,
-                ip,
-                success: false,
-                created_at: now,
-            })
-            .await;
         return Err(ApiError::invalid_credentials());
     };
     if !valid {
-        state
-            .store
-            .record_login_attempt(LoginAttempt {
-                key: rate_key,
-                ip,
-                success: false,
-                created_at: now,
-            })
-            .await;
         return Err(ApiError::invalid_credentials());
     }
 
-    state
-        .store
-        .record_login_attempt(LoginAttempt {
-            key: rate_key,
-            ip,
-            success: true,
-            created_at: now,
-        })
-        .await;
-    let challenge_id = state.tokens.token(24);
-    {
-        let mut challenges = state
-            .challenges
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        challenges.insert(
-            challenge_id.clone(),
-            AdminChallenge {
-                user_id: user.id,
-                expires_at: now + state.config.challenge_ttl,
-                attempts: 0,
-            },
-        );
-    }
-    audit(
+    let audit_event = audit_event(
         &state,
         Some(user.id),
         "admin.auth.challenge",
@@ -162,8 +113,33 @@ pub async fn admin_login(
         Some(user.public_id.clone()),
         json!({}),
         &headers,
-    )
-    .await;
+    );
+    state
+        .store
+        .finalize_login(
+            Some(reservation),
+            Some(LoginAttempt {
+                id: 0,
+                key: rate_key,
+                ip,
+                success: true,
+                created_at: now,
+            }),
+            None,
+            now,
+            Some(audit_event),
+        )
+        .await?;
+    let challenge_id = state.tokens.token(24);
+    state
+        .store
+        .create_mfa_challenge(
+            &challenge_id,
+            user.id,
+            now + state.config.challenge_ttl,
+            now,
+        )
+        .await?;
 
     Ok(json_status(
         StatusCode::OK,
@@ -194,22 +170,7 @@ pub async fn admin_mfa_verify(
         ));
     };
     let now = state.clock.now_secs();
-    let challenge = {
-        let mut challenges = state
-            .challenges
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        match challenges.get(&challenge_id) {
-            Some(challenge) if challenge.expires_at > now && challenge.attempts < 5 => {
-                Some(challenge.clone())
-            }
-            Some(_) => {
-                challenges.remove(&challenge_id);
-                None
-            }
-            None => None,
-        }
-    };
+    let challenge = state.store.get_mfa_challenge(&challenge_id, now).await;
     let Some(challenge) = challenge else {
         return Err(ApiError::unauthorized_with(
             "mfa_required",
@@ -217,34 +178,32 @@ pub async fn admin_mfa_verify(
         ));
     };
 
-    let valid = state
-        .admin_totp_secret
+    // Secreto por usuario (tabla mfa_totp); el secreto global del estado
+    // queda como respaldo histórico cuando el usuario no tiene fila.
+    let totp_record = state.store.find_totp_secret(challenge.user_id).await;
+    let step = totp_record
         .as_ref()
-        .is_some_and(|secret| verify_totp(secret, &code, now));
+        .map(|record| &record.secret)
+        .or(state.admin_totp_secret.as_deref())
+        .and_then(|secret| verify_totp_step(secret, &code, now));
+    // Anti-replay: un paso ya consumido no autentica una segunda vez.
+    let valid = match step {
+        Some(step) if totp_record.is_some() => state
+            .store
+            .mark_totp_step_used(challenge.user_id, step)
+            .await
+            .unwrap_or(false),
+        Some(_) => true,
+        None => false,
+    };
     if !valid {
-        let mut challenges = state
-            .challenges
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let remove = if let Some(entry) = challenges.get_mut(&challenge_id) {
-            entry.attempts += 1;
-            entry.attempts >= 5
-        } else {
-            false
-        };
-        if remove {
-            challenges.remove(&challenge_id);
-        }
+        state.store.record_failed_mfa_attempt(&challenge_id).await;
         return Err(ApiError::unauthorized_with(
             "invalid_mfa_code",
             "invalid MFA code",
         ));
     }
-    state
-        .challenges
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .remove(&challenge_id);
+    state.store.remove_mfa_challenge(&challenge_id).await;
 
     let user = state
         .store
@@ -252,10 +211,7 @@ pub async fn admin_mfa_verify(
         .await
         .filter(|user| user.kind == UserKind::Staff && user.status == UserStatus::Active)
         .ok_or_else(ApiError::unauthorized)?;
-    state.store.mark_login(user.id, now).await?;
-    let issued = issue_session(&state, user.id, SessionKind::Admin, &headers).await?;
-    state.store.set_session_mfa(issued.session.id, now).await?;
-    audit(
+    let audit_event = audit_event(
         &state,
         Some(user.id),
         "admin.auth.mfa",
@@ -263,8 +219,13 @@ pub async fn admin_mfa_verify(
         Some(user.public_id.clone()),
         json!({}),
         &headers,
-    )
-    .await;
+    );
+    state
+        .store
+        .finalize_login(None, None, Some(user.id), now, Some(audit_event))
+        .await?;
+    let issued = issue_session(&state, user.id, SessionKind::Admin, &headers).await?;
+    state.store.set_session_mfa(issued.session.id, now).await?;
 
     let response = Json(identity_payload(&user, &issued.csrf_token)).into_response();
     Ok(attach_session_cookie(&state, response, &issued))
@@ -283,10 +244,13 @@ pub async fn admin_step_up(
         .find_user(session.user_id)
         .await
         .ok_or_else(ApiError::unauthorized)?;
-    let password_ok = verify_password(&request.password, &user.password_hash);
-    let totp_ok = state
-        .admin_totp_secret
+    let password_ok =
+        verify_password_async(request.password.clone(), user.password_hash.clone()).await;
+    let totp_record = state.store.find_totp_secret(user.id).await;
+    let totp_ok = totp_record
         .as_ref()
+        .map(|record| &record.secret)
+        .or(state.admin_totp_secret.as_deref())
         .is_some_and(|secret| verify_totp(secret, &request.code, state.clock.now_secs()));
     if !password_ok || !totp_ok {
         audit(
@@ -353,6 +317,7 @@ pub async fn admin_recovery(
         .store
         .create_recovery_request(NewRecoveryRequest {
             user_id: owner.id,
+            recovery_key_id: None,
             status: "pending".to_owned(),
             requested_at: now,
             execute_after: now + state.config.recovery_delay,

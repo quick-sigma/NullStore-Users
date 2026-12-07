@@ -12,7 +12,7 @@ use crate::{
     models::{AuditEvent, Session, SessionKind, User},
     security::{client_ip, constant_time_eq, cookie_value, session_cookie, sha256_hex, user_agent},
     state::{AppState, EmailMessage},
-    store::{NewSession, StoreError, role_permissions},
+    store::{LoginAttemptReservation, NewSession, StoreError, role_permissions},
 };
 
 /// Sesión emitida con sus secretos en claro, solo para la respuesta.
@@ -59,18 +59,23 @@ pub async fn optional_session(
             SessionKind::Customer => state.config.session_idle_ttl,
             SessionKind::Admin => state.config.admin_session_idle_ttl,
         };
-        let idle_expires_at = (now + idle_ttl).min(session.expires_at);
-        if state
-            .store
-            .touch_session(session.id, now, idle_expires_at)
-            .await
-            .is_err()
-        {
-            continue;
-        }
         let mut session = session;
-        session.last_seen_at = now;
-        session.idle_expires_at = idle_expires_at;
+        // Touch amortizado: en rqlite cada touch es una escritura Raft.
+        // Solo se persiste cuando queda menos de la mitad del TTL idle;
+        // la sesion sigue siendo valida porque idle_expires_at > now.
+        if session.idle_expires_at.saturating_sub(now) <= idle_ttl / 2 {
+            let idle_expires_at = (now + idle_ttl).min(session.expires_at);
+            if state
+                .store
+                .touch_session(session.id, now, idle_expires_at)
+                .await
+                .is_err()
+            {
+                continue;
+            }
+            session.last_seen_at = now;
+            session.idle_expires_at = idle_expires_at;
+        }
         return Some(session);
     }
     None
@@ -112,6 +117,34 @@ pub fn require_csrf(
         Ok(())
     } else {
         Err(ApiError::csrf_invalid())
+    }
+}
+
+/// Reserva un cupo de intento de login esperando a que se libere.
+/// Los intentos en curso cuentan (anti fuerza bruta en paralelo), pero
+/// al completarse con exito la reserva se libera en finalize_login: una
+/// oleada de logins validos de la misma cuenta+IP no recibe 429 falso,
+/// solo espera su turno. Vencidos 3 s sin cupo, 429 honesto.
+pub async fn reserve_login_with_wait(
+    state: &AppState,
+    key: &str,
+    ip: &str,
+    now: u64,
+) -> Result<LoginAttemptReservation, ApiError> {
+    let since = now.saturating_sub(state.config.login_rate_window);
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        if let Some(reservation) = state
+            .store
+            .reserve_login_attempt(key, ip, now, state.config.login_rate_limit, since)
+            .await
+        {
+            return Ok(reservation);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(ApiError::rate_limited());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
 }
 
@@ -211,6 +244,30 @@ pub fn identity_payload(user: &User, csrf_token: &str) -> serde_json::Value {
     })
 }
 
+/// Construye el evento de auditoria sin persistirlo, para componerlo en
+/// la misma transaccion de la operacion auditada (finalize_login, alta, orden).
+#[allow(clippy::too_many_arguments)]
+pub fn audit_event(
+    state: &AppState,
+    actor_user_id: Option<u64>,
+    action: &str,
+    target_type: &str,
+    target_id: Option<String>,
+    metadata: serde_json::Value,
+    headers: &HeaderMap,
+) -> AuditEvent {
+    AuditEvent {
+        actor_user_id,
+        action: action.to_owned(),
+        target_type: target_type.to_owned(),
+        target_id,
+        ip: Some(client_ip(headers)),
+        user_agent: user_agent(headers),
+        metadata,
+        created_at: state.clock.now_secs(),
+    }
+}
+
 /// Registra un evento de auditoría sin exponer secretos.
 #[allow(clippy::too_many_arguments)]
 pub async fn audit(
@@ -222,19 +279,16 @@ pub async fn audit(
     metadata: serde_json::Value,
     headers: &HeaderMap,
 ) {
-    state
-        .store
-        .record_audit(AuditEvent {
-            actor_user_id,
-            action: action.to_owned(),
-            target_type: target_type.to_owned(),
-            target_id,
-            ip: Some(client_ip(headers)),
-            user_agent: user_agent(headers),
-            metadata,
-            created_at: state.clock.now_secs(),
-        })
-        .await;
+    let event = audit_event(
+        state,
+        actor_user_id,
+        action,
+        target_type,
+        target_id,
+        metadata,
+        headers,
+    );
+    state.store.record_audit(event).await;
 }
 
 /// Envía un token de un solo uso sin bloquear la respuesta si el email falla.

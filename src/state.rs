@@ -7,7 +7,7 @@
 
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, RwLock},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -15,6 +15,7 @@ use async_trait::async_trait;
 
 use crate::{
     models::{Product, User, UserKind, UserStatus},
+    rqlite::RqliteStore,
     security::{random_id, random_token, sha256_hex},
     store::{InMemoryStore, UserStore},
 };
@@ -121,6 +122,15 @@ impl EmailSender for LoggingEmailSender {
 #[async_trait]
 pub trait CatalogClient: Send + Sync {
     async fn product(&self, product_id: u64) -> Option<Product>;
+
+    /// Descuenta stock de forma atomica en el checkout. Devuelve false si
+    /// no hay stock suficiente (la orden no debe crearse ni descontarse).
+    async fn decrement_stock(&self, _product_id: u64, _variant_id: Option<u64>, _qty: u32) -> bool {
+        true
+    }
+
+    /// Revierte un descuento previo (compensacion si la orden falla).
+    async fn restore_stock(&self, _product_id: u64, _variant_id: Option<u64>, _qty: u32) {}
 }
 
 /// Catálogo vacío para el binario hasta integrar el backend de productos.
@@ -137,7 +147,7 @@ impl CatalogClient for EmptyCatalog {
 /// Catálogo determinista de fixtures.
 #[derive(Clone, Debug, Default)]
 pub struct InMemoryCatalog {
-    products: HashMap<u64, Product>,
+    products: Arc<RwLock<HashMap<u64, Product>>>,
 }
 
 impl InMemoryCatalog {
@@ -155,14 +165,44 @@ impl InMemoryCatalog {
                 },
             );
         }
-        Self { products }
+        Self {
+            products: Arc::new(RwLock::new(products)),
+        }
     }
 }
 
 #[async_trait]
 impl CatalogClient for InMemoryCatalog {
     async fn product(&self, product_id: u64) -> Option<Product> {
-        self.products.get(&product_id).cloned()
+        self.products
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&product_id)
+            .cloned()
+    }
+
+    async fn decrement_stock(&self, product_id: u64, _variant_id: Option<u64>, qty: u32) -> bool {
+        let mut products = self
+            .products
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match products.get_mut(&product_id) {
+            Some(product) if product.stock >= qty => {
+                product.stock -= qty;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    async fn restore_stock(&self, product_id: u64, _variant_id: Option<u64>, qty: u32) {
+        let mut products = self
+            .products
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(product) = products.get_mut(&product_id) {
+            product.stock = product.stock.saturating_add(qty);
+        }
     }
 }
 
@@ -204,14 +244,6 @@ impl Default for Config {
     }
 }
 
-/// Desafío TOTP pendiente de verificación.
-#[derive(Clone, Debug)]
-pub struct AdminChallenge {
-    pub user_id: u64,
-    pub expires_at: u64,
-    pub attempts: u32,
-}
-
 /// Estado compartido y clonable de la API.
 #[derive(Clone)]
 pub struct AppState {
@@ -225,7 +257,6 @@ pub struct AppState {
     pub owner_recovery_key_hash: Option<Arc<String>>,
     /// Hash señuelo para igualar el costo de Argon2 en logins inexistentes.
     pub dummy_password_hash: Arc<String>,
-    pub challenges: Arc<Mutex<HashMap<String, AdminChallenge>>>,
 }
 
 impl AppState {
@@ -281,7 +312,15 @@ impl AppState {
                 now,
             ),
         ];
-        let store: Arc<dyn UserStore> = Arc::new(InMemoryStore::new().with_users(users));
+        let fixture_totp_secret = crate::security::decode_hex_secret(FIXTURE_ADMIN_TOTP_HEX);
+        let mut memory_store = InMemoryStore::new().with_users(users);
+        if let Some(secret) = &fixture_totp_secret {
+            // Secreto TOTP por usuario: staff fixture (admin=2, owner=4).
+            memory_store = memory_store
+                .with_totp_secret(2, secret.clone())
+                .with_totp_secret(4, secret.clone());
+        }
+        let store: Arc<dyn UserStore> = Arc::new(memory_store);
         Self {
             store,
             clock: Arc::new(SystemClock),
@@ -289,14 +328,12 @@ impl AppState {
             email,
             catalog: Arc::new(InMemoryCatalog::with_fixtures()),
             config: Arc::new(Config::default()),
-            admin_totp_secret: crate::security::decode_hex_secret(FIXTURE_ADMIN_TOTP_HEX)
-                .map(Arc::new),
+            admin_totp_secret: fixture_totp_secret.map(Arc::new),
             owner_recovery_key_hash: Some(Arc::new(sha256_hex(FIXTURE_OWNER_RECOVERY_KEY))),
             dummy_password_hash: Arc::new(
                 crate::security::fixture_password_hash(FIXTURE_PASSWORD)
                     .expect("hash señuelo de fixtures"),
             ),
-            challenges: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -319,19 +356,44 @@ impl AppState {
                 "NULLSTORE_OWNER_RECOVERY_KEY_SHA256 no configurado; la recuperación del owner está deshabilitada"
             );
         }
+        // Persistencia real si RQLITE_* está completo; si no, memoria
+        // (útil para desarrollo local, sin persistir entre reinicios).
+        let (store, db_catalog): (Arc<dyn UserStore>, Option<Arc<dyn CatalogClient>>) =
+            match RqliteStore::from_env() {
+                Some(rqlite) => {
+                    let catalog = rqlite.catalog_client();
+                    (Arc::new(rqlite), Some(Arc::new(catalog)))
+                }
+                None => {
+                    tracing::warn!(
+                        "RQLITE_URL/RQLITE_USER/RQLITE_PASSWORD incompletos; usando InMemoryStore (sin persistencia)"
+                    );
+                    (Arc::new(InMemoryStore::new()), None)
+                }
+            };
+        let catalog: Arc<dyn CatalogClient> =
+            if std::env::var("NULLSTORE_CATALOG_FIXTURES").is_ok_and(|value| value == "1") {
+                tracing::warn!(
+                    "NULLSTORE_CATALOG_FIXTURES=1; catálogo fixture en memoria (solo stress/dev)"
+                );
+                Arc::new(InMemoryCatalog::with_fixtures())
+            } else if let Some(catalog) = db_catalog {
+                catalog
+            } else {
+                Arc::new(EmptyCatalog)
+            };
         Self {
-            store: Arc::new(InMemoryStore::new()),
+            store,
             clock: Arc::new(SystemClock),
             tokens: Arc::new(SystemTokens),
             email: Arc::new(LoggingEmailSender),
-            catalog: Arc::new(EmptyCatalog),
+            catalog,
             config: Arc::new(Config::default()),
             admin_totp_secret,
             owner_recovery_key_hash,
             dummy_password_hash: Arc::new(
                 crate::security::hash_password(FIXTURE_PASSWORD).expect("hash señuelo de arranque"),
             ),
-            challenges: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 }

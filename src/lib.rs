@@ -7,6 +7,7 @@
 pub mod error;
 pub mod models;
 pub mod routes;
+pub mod rqlite;
 pub mod security;
 pub mod state;
 pub mod store;

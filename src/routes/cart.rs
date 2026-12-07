@@ -16,6 +16,7 @@ use crate::{
     models::{CartItemView, CartView},
     routes::support::{json_status, require_csrf, require_customer},
     state::AppState,
+    store::{CartLimit, IdempotencyClaim, StoreError, claim_or_wait_idempotency},
 };
 
 /// Ítem que envía el frontend.
@@ -127,28 +128,29 @@ pub async fn add_cart_item(
     }
     let now = state.clock.now_secs();
     let cart = state.store.cart_for_user(session.user_id, now).await?;
-    let existing = state
+    // Incremento atómico en el almacén: la lectura de la cantidad actual y
+    // la escritura son una sola operación, sin ventana de actualización perdida.
+    let item = match state
         .store
-        .find_cart_item_by_sku(cart.id, request.product_id, request.variant_id)
-        .await;
-    let current_qty = existing.as_ref().map_or(0, |item| item.qty);
-    let desired_qty = current_qty.saturating_add(request.qty);
-    if desired_qty > product.stock {
-        return Err(ApiError::conflict(
-            "insufficient_stock",
-            "requested quantity exceeds stock",
-        ));
-    }
-    let item = state
-        .store
-        .set_cart_item_qty(
+        .increment_cart_item(
             cart.id,
             request.product_id,
             request.variant_id,
-            desired_qty,
+            request.qty,
+            CartLimit::Max(product.stock),
             now,
         )
-        .await?;
+        .await
+    {
+        Ok(item) => item,
+        Err(StoreError::Conflict("insufficient_stock")) => {
+            return Err(ApiError::conflict(
+                "insufficient_stock",
+                "requested quantity exceeds stock",
+            ));
+        }
+        Err(error) => return Err(ApiError::from(error)),
+    };
     Ok(json_status(
         StatusCode::CREATED,
         serde_json::to_value(item_view(&item, product.unit_price_clp))
@@ -240,17 +242,50 @@ pub async fn merge_cart(
         .merge_id
         .as_deref()
         .map(|merge_id| format!("cart:{}:{merge_id}", session.user_id));
-    if let Some(key) = merge_key.as_deref()
-        && let Some(previous) = state.store.get_idempotency(key).await
-    {
-        return Ok(Json(previous).into_response());
+    let mut claimed = false;
+    if let Some(key) = merge_key.as_deref() {
+        match claim_or_wait_idempotency(state.store.as_ref(), key).await {
+            IdempotencyClaim::Claimed => {
+                claimed = true;
+            }
+            IdempotencyClaim::Completed(previous) => {
+                return Ok(Json(previous).into_response());
+            }
+            IdempotencyClaim::InProgress => {
+                return Err(ApiError::conflict(
+                    "idempotency_in_progress",
+                    "idempotent operation already in progress",
+                ));
+            }
+        }
     }
+    match merge_cart_body(&state, session.user_id, &request).await {
+        Ok(response) => {
+            if let Some(key) = merge_key.as_deref() {
+                state.store.save_idempotency(key, response.clone()).await;
+            }
+            Ok(Json(response).into_response())
+        }
+        Err(error) => {
+            if claimed && let Some(key) = merge_key.as_deref() {
+                state.store.release_idempotency(key).await;
+            }
+            Err(error)
+        }
+    }
+}
+
+async fn merge_cart_body(
+    state: &AppState,
+    user_id: u64,
+    request: &CartMergeRequest,
+) -> Result<serde_json::Value, ApiError> {
     if request.items.is_empty() {
         return Err(ApiError::validation("items must not be empty"));
     }
 
     let now = state.clock.now_secs();
-    let cart = state.store.cart_for_user(session.user_id, now).await?;
+    let cart = state.store.cart_for_user(user_id, now).await?;
     let mut requested: BTreeMap<(u64, Option<u64>), u32> = BTreeMap::new();
     for line in &request.items {
         if line.qty == 0 {
@@ -291,18 +326,23 @@ pub async fn merge_cart(
             }
             continue;
         }
+        // El incremento es atómico y capado por stock en el almacén; la
+        // lectura previa solo alimenta el reporte de ajustes.
         state
             .store
-            .set_cart_item_qty(cart.id, product_id, variant_id, final_qty, now)
+            .increment_cart_item(
+                cart.id,
+                product_id,
+                variant_id,
+                requested_qty,
+                CartLimit::Cap(product.stock),
+                now,
+            )
             .await?;
     }
 
-    let response = json!({
-        "cart": cart_view(&state, cart.id).await?,
+    Ok(json!({
+        "cart": cart_view(state, cart.id).await?,
         "adjusted": adjusted,
-    });
-    if let Some(key) = merge_key.as_deref() {
-        state.store.save_idempotency(key, response.clone()).await;
-    }
-    Ok(Json(response).into_response())
+    }))
 }
