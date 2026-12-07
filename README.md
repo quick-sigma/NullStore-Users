@@ -12,6 +12,16 @@ Base inicial de la API de usuarios y autenticación de NullStore, construida con
 | [Serde](https://serde.rs) | 1 | Serialización JSON |
 | [tracing](https://github.com/tokio-rs/tracing) | 0.1 | Logs estructurados |
 
+## Base de datos
+
+SQLite sobre **rqlite** en `http://127.0.0.1:4001` (contenedor `nullstore-rqlite`), usuario
+`SQlite` y Basic Auth. Las credenciales viven en `.env` (ignorado por git).
+
+- Cómo funciona, cómo conectarse, migraciones y **group commit**:
+  [docs/base-de-datos.md](docs/base-de-datos.md)
+- Esquema: `migrations/001_auth.sql` + `simulation/schema/002_cart_order.sql`.
+- Benchmark de estrés: `Database/docs/auth-benchmark.md` (repo hermano).
+
 ## Estructura
 
 ```text
