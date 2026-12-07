@@ -66,6 +66,23 @@ cargo test
 Las actualizaciones de seguridad y su justificación se documentan en
 [docs/actualizacion-seguridad-2026-12.md](docs/actualizacion-seguridad-2026-12.md).
 
+El diseño de autenticación, los diagramas de flujo y el esquema de base de datos están en
+[docs/decision-autenticacion.md](docs/decision-autenticacion.md). Los hechos confirmados
+y las decisiones abiertas están en [docs/hechos-diseno-autenticacion.md](docs/hechos-diseno-autenticacion.md).
+El modelo unificado de auth, carrito y órdenes está en
+[docs/modelo-datos-nullstore.md](docs/modelo-datos-nullstore.md). La comparación de opciones
+está en [docs/matriz-riesgo-autenticacion.md](docs/matriz-riesgo-autenticacion.md).
+
+El handoff de base de datos, contrato del backend y plan de tests está en
+[docs/hechos-base-datos-y-backend.md](docs/hechos-base-datos-y-backend.md).
+
+La simulación de la base y de los supuestos está en
+[simulation/README.md](simulation/README.md). Se ejecuta con:
+
+```bash
+python3 simulation/simulate_db.py
+```
+
 Verificación local:
 
 ```bash
