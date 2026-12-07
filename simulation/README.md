@@ -23,6 +23,25 @@ RESULTADO: 58 PASS / 0 FAIL
 
 La ruta de la base temporal se imprime al inicio. Puedes abrirla con `sqlite3` para inspeccionar los datos.
 
+## Validación del contenedor rqlite
+
+`simulate_db.py` valida el esquema en SQLite local. Para comprobar el
+contenedor rqlite real sin escribir ni aplicar migraciones:
+
+```bash
+python3 simulation/apply_db_container.py
+python3 simulation/validate_db_container.py
+```
+
+Por defecto usa la instancia de prueba documentada en `.env.example`
+(`http://127.0.0.1:4002`). Para apuntar a otra instancia, exporta
+`RQLITE_URL`, `RQLITE_USER` y `RQLITE_PASSWORD`; el script nunca imprime la
+contraseña ni ejecuta `/db/execute`.
+
+Comprueba: autenticación del API, las 21 tablas de las migraciones 001, 002 y 003,
+`schema_migration` con versiones 1 y 2, columnas clave, `foreign_key_check`
+sin violaciones y la presencia (o ausencia) de un cliente rqlite en `src/`.
+
 ## Qué prueba
 
 ### Identidad

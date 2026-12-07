@@ -1,0 +1,10 @@
+.git
+target
+docs
+tests
+simulation
+migrations
+ci
+scripts
+.env
+*.log
