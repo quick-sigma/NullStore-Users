@@ -60,3 +60,15 @@ RUST_LOG=debug cargo run
 ```bash
 cargo test
 ```
+
+## Seguridad y dependencias
+
+Las actualizaciones de seguridad y su justificación se documentan en
+[docs/actualizacion-seguridad-2026-12.md](docs/actualizacion-seguridad-2026-12.md).
+
+Verificación local:
+
+```bash
+cargo audit
+cargo test
+```
